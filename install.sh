@@ -4,17 +4,18 @@
 # 两种用法：
 #
 #   1) 在目标 VPS 上直接跑（只装 agent, 单机调优）
-#      curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/install.sh | bash
+#      curl -fsSL https://raw.githubusercontent.com/kuss0/tcpfit/main/install.sh | bash
 #      然后: tcpfit detect
 #
 #   2) 在控制端跑（装完整项目, 管理多台机器 —— 未上线, 尚未在真实环境验证）
-#      curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/install.sh | bash -s -- --full
+#      curl -fsSL https://raw.githubusercontent.com/kuss0/tcpfit/main/install.sh | bash -s -- --full
 #      然后: cd /opt/tcpfit && python3 orchestrator/fleet.py detect
 
 set -euo pipefail
 
-REPO="Kylin010/tcpfit"
-RAW="https://raw.githubusercontent.com/$REPO/main"
+REPO="kuss0/tcpfit"
+REF="${TCPFIT_REF:-main}"
+RAW="https://raw.githubusercontent.com/$REPO/$REF"
 PREFIX="${PREFIX:-/usr/local/bin}"
 PROJECT_DIR="${PROJECT_DIR:-/opt/tcpfit}"
 MODE=agent
@@ -44,6 +45,7 @@ if [ "$MODE" = agent ]; then
   # -f 只挡 HTTP 错误码, 挡不住响应体中途断流; die 之后也没有任何恢复.
   # 实测: 截断后 tcpfit 只剩 3 行, `tcpfit version` 返回 127.
   # tcpfit 自己的 update 用的就是临时文件 + mv, 这里要一致.
+  mkdir -p "$PREFIX"
   tmp=$(mktemp "$PREFIX/.tcpfit.XXXXXX") || die "无法在 $PREFIX 建临时文件"
   trap 'rm -f "$tmp"' EXIT
   curl -fsSL "$RAW/tcpfit.sh" -o "$tmp" \
@@ -55,6 +57,11 @@ if [ "$MODE" = agent ]; then
     || die "下载内容不完整, 原有安装未改动"
   bash -n "$tmp" 2>/dev/null \
     || die "下载内容语法不完整（多半是传输被截断）, 原有安装未改动"
+  command -v sha256sum >/dev/null || die "需要 sha256sum"
+  sums=$(curl -fsSL --max-time 20 "$RAW/SHA256SUMS") || die "无法读取 SHA256SUMS，未更新"
+  expected=$(printf '%s\n' "$sums" | awk '$2=="tcpfit.sh" {print $1}')
+  actual=$(sha256sum "$tmp" | awk '{print $1}')
+  [ -n "$expected" ] && [ "$expected" = "$actual" ] || die "SHA256 不匹配，未更新"
   # 必须显式 755, 不能用 chmod +x —— mktemp 建的是 0600,
   # +x 只加执行位得到 0711: 组和其他有 x 却没有 r, 而 shell 脚本
   # 要可读才能执行, 普通用户跑 tcpfit 会直接 Permission denied.
@@ -77,6 +84,7 @@ if [ "$MODE" = agent ]; then
 
   echo
   echo "下一步："
+  echo "    tcpfit init plan --key-file /root/key.pub --ssh-port 5522"
   echo "    tcpfit detect                       # 看机器画像"
   echo "    tcpfit tune --role proxy --bw 500   # 基础调优"
   echo "    tcpfit sweep --peer <近处iperf3服务器> --nominal 500"

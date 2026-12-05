@@ -2,12 +2,104 @@
 
 按每台机器实测推导的 TCP 调优工具. 不套用固定参数, 实测 BDP 与限速器拐点.
 
-本脚本由 [kylin010](https://github.com/Kylin010) 编写和维护.
+TCP 调优核心来自 [kylin010](https://github.com/Kylin010/tcpfit)。这个 fork 增加新 VPS 的安全初始化，保留原作者署名和许可证。
+
+## 新 VPS：安全 + 网络
+
+初始化目前支持 **Debian / Ubuntu + systemd + root SSH**。默认 SSH 端口 **5522**，只接受 ED25519 公钥。
+准备阶段安装 nftables、Fail2ban 和 python3-systemd，添加公钥，关闭密码及交互式密码认证，保留旧 SSH 端口和现有连接；
+必须从准备完成后新建的连接登录指定端口、使用指定公钥，再确认关闭旧端口。超时会自动恢复原安全配置，回滚计时器重启后也会启动。
+
+先安装本 fork（需 curl、python3 和 sha256sum）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kuss0/tcpfit/main/install.sh -o /tmp/tcpfit-install.sh
+bash /tmp/tcpfit-install.sh
+```
+
+把客户端已有的 **公钥** 放到服务器 `/root/login.pub`。用 Termark 时，从其保存的 ED25519 凭据复制公钥；私钥始终留在客户端。
+
+```bash
+# 只检查并展示计划，不改 SSH / 防火墙；端口按实际业务添加
+# 已装 Tailscale 时加 --tailscale；没有就省略
+tcpfit init plan --key-file /root/login.pub --ssh-port 5522 --allow-tcp 80,443 --tailscale
+
+# 开始准备，默认 600 秒自动回滚
+# --bw 填套餐或实测带宽；--rtt 填目标业务 RTT，默认 150 ms
+# 省略 --bw 只配置安全，稍后单独做网络调优
+tcpfit init prepare --key-file /root/login.pub --ssh-port 5522 \
+  --allow-tcp 80,443 --tailscale --bw 500 --rtt 150 --role proxy
+```
+
+**接下来必须新建 SSH 连接**：客户端改用端口 5522 和刚才公钥对应的私钥。Termark 的旧连接池不算新登录，需建立新的连接/临时资产。
+新端口的主机指纹须与原已验证连接中的主机公钥一致。
+
+```bash
+# 只在新建的 root 密钥连接中执行
+tcpfit init confirm
+
+# 查看事务、备份路径和网络调优退出码
+tcpfit init status
+
+# 撤销安全初始化；TCP 参数有独立快照
+tcpfit init rollback
+tcpfit rollback
+```
+
+`confirm` 会核对 SSH 连接的目标端口、sshd 父进程、认证日志时间和公钥 SHA256 指纹。
+旧连接、别的密钥、密码认证或只是看到一个端口监听，都不能完成确认。
+确认后收掉旧 SSH 端口，取消回滚计时器；提供了 `--bw` 时调用原有 `tcpfit tune`。
+网络调优失败会明确报告，已确认的安全配置保留。新机流程不自动 sweep 或猜测限速值。
+
+初始化具体包含：
+
+- **SSH**：公钥登录，禁止密码/键盘交互认证；root 仅允许公钥；认证尝试 3 次，登录宽限 30 秒。cloud-init 同步关闭密码登录。
+- **Fail2ban**：systemd 日志、aggressive SSH 检测、10 分钟内 5 次失败封禁 1 小时，重复封禁递增，最长 7 天；兼容 IPv4/IPv6，数据库保留 8 天。
+- **防火墙**：仅管理 `inet tcpfit_host` 表，入站默认拒绝，出站及转发保持原有管理方式。放行已建立连接、回环、ICMP/ICMPv6、DHCP、SSH 和显式业务端口；`--tailscale` 放行 tailscale0 和 UDP 41641。
+- **保护现有服务**：不执行 `flush ruleset`，不删除 Docker/Tailscale/Fail2ban 表，也不限制现有转发。容器映射端口和其他转发规则仍由原管理器负责，不等同于封锁容器公网暴露。
+- **备份及回滚**：`/var/lib/tcpfit/init/` 内每次独立保存原文件、权限、所属用户、服务状态、自己的 nft 表和事务。写配置失败立即回滚；超时也回滚。新增软件包保留。
+
+遇到启用的 UFW/firewalld、SSH socket activation、自定义 AuthorizedKeysFile/Command、已有拒绝入站的防火墙，或 SSH `Match` 覆盖关键设置时会停止并报告。
+不会猜测已有服务需要哪些端口。云厂商安全组也要允许新端口；确认超时可从原端口重新登录。
+当前只支持 root，未承诺其他发行版和非 root 用户，也不自动重启服务器。
+
+测速与整形沿用原功能。例如 IPv6 小鸡：
+
+```bash
+IP_FAMILY=-6 tcpfit probe --peer <近处iperf3服务器>
+# 将实测值用于 --bw；业务 RTT 独立填写
+IP_FAMILY=-6 tcpfit tune --role proxy --bw 500 --rtt 150
+# sweep 会产生真实流量，按结果决定是否整形
+tcpfit sweep -6 --peer <近处iperf3服务器> --nominal 500
+tcpfit shape --rate <实测推荐值>
+IP_FAMILY=-6 tcpfit verify --peer <近处iperf3服务器>
+```
+
+初始化调用网络调优时关闭匿名计数。其他命令可用 `TCPFIT_NO_TELEMETRY=1` 或
+`touch /var/lib/tcpfit/no-telemetry` 关闭。fork 安装、自安装和更新入口均指向 `kuss0/tcpfit`；
+`update` 只接受本 fork 的 Release，没有 Release 时保留当前版本；安装 main 可重跑上面的安装脚本。
+可以用 `TCPFIT_REF=<commit>` 固定 agent 安装来源。
+
+## 开发验证
+
+初始化源码是 `scripts/vps_init.py`，由 `python3 scripts/bundle_init.py` 嵌入单文件 `tcpfit.sh`，
+部署无需额外模块文件。修改后运行：
+
+```bash
+python3 scripts/bundle_init.py
+python3 -m unittest discover -s tests -v
+python3 scripts/bundle_init.py --check
+bash -n tcpfit.sh install.sh
+sha256sum tcpfit.sh install.sh > SHA256SUMS
+```
+
+测试覆盖端口/公钥输入、SSH 配置保留、新连接证据、防火墙表隔离、失败回滚与计时器竞态。
+真实服务器验收仍需检查新密钥登录、旧端口关闭、Fail2ban 规则及业务可达性；单元测试不代替这些检查。
 
 ## 安装
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/kuss0/tcpfit/main/tcpfit.sh)
 ```
 
 跑完直接出菜单, 选 1 全自动. 脚本会装到 `/usr/local/bin/tcpfit`, 以后敲 `tcpfit` 即可.
